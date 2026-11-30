@@ -273,3 +273,68 @@ def test_wms_query_returns_specific_reason(monkeypatch, raw, expected):
     assert result["error_source"] == "sf"
     assert result["error_source_label"] == "顺丰侧"
     conn.execute.assert_not_called()
+
+
+def test_cancel_unpushed_failed_outbound_when_sf_confirms_not_found(monkeypatch):
+    conn = AsyncMock()
+    conn.fetchrow.return_value = dict(
+        id=101254,
+        bill_no="FHTZ20261124000229",
+        erp_order="FHTZ20261124000229",
+        status="failed",
+        bill_type="outbound",
+        sf_receipt_id="",
+    )
+    mock_pool(monkeypatch, conn)
+    monkeypatch.setattr(
+        sf_outbound,
+        "query_outbound_status",
+        AsyncMock(return_value={"head": "PART", "raw": xml("订单不存在", bill="FHTZ20261124000229")}),
+    )
+    unexpected_cancel = AsyncMock()
+    monkeypatch.setattr(sf_outbound, "cancel_outbound_order", unexpected_cancel)
+
+    result = run(sf_dashboard.cancel_record(101254))
+    assert result["success"] is True
+    assert result["sf_result"]["not_in_sf"] is True
+    unexpected_cancel.assert_not_called()
+    conn.execute.assert_called_once()
+    assert "顺丰无此单" in conn.execute.call_args.args[1]
+
+
+@pytest.mark.parametrize(
+    "status,receipt_id,wms_raw",
+    [
+        ("failed", "SO12345", xml("订单不存在", bill="P1")),
+        ("success", "", xml("订单不存在", bill="P1")),
+        ("failed", "", "<html>502 Bad Gateway</html>"),
+    ],
+)
+def test_cancel_does_not_bypass_sf_without_all_preconditions(monkeypatch, status, receipt_id, wms_raw):
+    from fastapi import HTTPException
+
+    conn = AsyncMock()
+    conn.fetchrow.return_value = dict(
+        id=2,
+        bill_no="P1",
+        erp_order="P1",
+        status=status,
+        bill_type="outbound",
+        sf_receipt_id=receipt_id,
+    )
+    mock_pool(monkeypatch, conn)
+    monkeypatch.setattr(
+        sf_outbound,
+        "query_outbound_status",
+        AsyncMock(return_value={"head": "PART", "raw": wms_raw}),
+    )
+    cancel_mock = AsyncMock(return_value={"success": False, "raw": xml("订单不存在", bill="P1")})
+    monkeypatch.setattr(sf_outbound, "cancel_outbound_order", cancel_mock)
+
+    with pytest.raises(HTTPException) as exc_info:
+        run(sf_dashboard.cancel_record(2))
+    assert exc_info.value.status_code == 502
+    assert "订单不存在" in exc_info.value.detail
+    cancel_mock.assert_called_once()
+    conn.execute.assert_not_called()
+

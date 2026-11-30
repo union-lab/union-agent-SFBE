@@ -409,6 +409,9 @@ async def cancel_record(record_id: int, body: CancelRequest | None = None):
 
     bill_type = rec["bill_type"]
     erp_order = rec["erp_order"]
+    is_unpushed_failed = (
+        rec["status"] == "failed" and not (rec.get("sf_receipt_id") or "").strip()
+    )
 
     try:
         if bill_type in OUTBOUND_BILL_TYPES:
@@ -427,12 +430,16 @@ async def cancel_record(record_id: int, body: CancelRequest | None = None):
 
             live_raw = live_status.get("raw", "") if isinstance(live_status, dict) else ""
             live_header = _parse_wms_header(live_raw)
+            live_note = response_error(live_raw, (rec["bill_no"], erp_order)) or ""
             if (
                 isinstance(live_status, dict)
                 and live_status.get("head") == "OK"
                 and live_header.get("OrderStatus") == "1400"
             ):
                 result = {"success": True, "raw": live_raw, "already_cancelled": True}
+            elif is_unpushed_failed and "订单不存在" in live_note:
+                # 推送失败且从未拿到顺丰回执，同时顺丰实时查询明确确认订单不存在，允许本地取消。
+                result = {"success": True, "raw": live_raw, "not_in_sf": True}
             else:
                 result = await cancel_outbound_order(
                     erp_order, rec.get("sf_receipt_id") or ""
@@ -450,7 +457,11 @@ async def cancel_record(record_id: int, body: CancelRequest | None = None):
             )
             content = _sf_xml("CANCEL_PURCHASE_ORDER_SERVICE", cancel_body)
             ok, _, raw = await _sf_send("CANCEL_PURCHASE_ORDER_SERVICE", content)
-            result = {"success": ok, "raw": raw[:500]}
+            cancel_note = response_error(raw, (rec["bill_no"], erp_order)) or ""
+            if not ok and is_unpushed_failed and "订单不存在" in cancel_note:
+                result = {"success": True, "raw": raw[:500], "not_in_sf": True}
+            else:
+                result = {"success": ok, "raw": raw[:500]}
         else:
             raise HTTPException(400, f"未知单据类型: {bill_type}")
     except HTTPException:
@@ -470,9 +481,15 @@ async def cancel_record(record_id: int, body: CancelRequest | None = None):
             erp_order,
             raw_result[:500],
         )
-        raise HTTPException(502, f"顺丰取消失败，未修改本地状态: {raw_result[:300]}")
+        readable_err = response_error(raw_result, (rec["bill_no"], erp_order)) or raw_result[:300]
+        raise HTTPException(502, f"顺丰取消失败，未修改本地状态: {readable_err}")
 
-    reason = body.reason if body and body.reason else "中控平台手动取消"
+    default_reason = (
+        "推送失败且顺丰无此单，中控平台本地取消"
+        if isinstance(result, dict) and result.get("not_in_sf")
+        else "中控平台手动取消"
+    )
+    reason = body.reason if body and body.reason else default_reason
     async with pool.acquire() as conn:
         await conn.execute(
             """UPDATE ads_sf_push_record
