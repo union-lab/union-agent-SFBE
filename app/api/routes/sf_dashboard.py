@@ -305,7 +305,7 @@ async def list_records(
         rows = await conn.fetch(
             f"""SELECT r.id, r.bill_no, r.bill_type, r.erp_order,
                        r.sf_receipt_id, r.status, r.error_message, r.items_json,
-                       CASE WHEN r.status = 'failed' THEN r.sf_response END AS sf_response,
+                       CASE WHEN r.status IN ('failed', 'unaudit_cancel_failed') THEN r.sf_response END AS sf_response,
                        r.outstock_no, r.fhtz_fid,
                        r.carrier_code, r.carrier_name, r.waybill_no,
                        r.sf_wms_status, r.sf_wms_status_text,
@@ -564,6 +564,8 @@ async def get_wms_status(record_id: int):
         return {
             "success": False,
             "message": message or "顺丰返回异常，未提供具体错误原因",
+            "error_source": "sf",
+            "error_source_label": "顺丰侧",
             "raw": raw[:500],
         }
 
