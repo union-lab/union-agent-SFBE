@@ -3136,10 +3136,36 @@ def _is_cancel_success(resp: dict) -> bool:
     return False
 
 
-async def _query_kingdee_doc_status(
+_KD_DOC_FOUND = "FOUND"
+_KD_DOC_NOT_FOUND = "NOT_FOUND"
+_KD_DOC_QUERY_ERROR = "QUERY_ERROR"
+
+
+def _is_kingdee_error_rows(rows: object) -> bool:
+    """识别金蝶 ExecuteBillQuery 返回的错误字典结构（含一维 [dict] 与二维 [[dict]]）。"""
+    if not isinstance(rows, list):
+        return True
+    if len(rows) == 0:
+        return False
+    for row in rows:
+        if isinstance(row, dict):
+            return True
+        if not isinstance(row, list) or len(row) == 0:
+            return True
+        if isinstance(row[0], dict):
+            return True
+    return False
+
+
+async def _query_kingdee_doc_status_checked(
     kingdee: KingdeeClient, form_id: str, bill_no: str
-) -> tuple[str | None, str | None]:
-    """查金蝶单据当前的 FDocumentStatus + FApproveDate"""
+) -> tuple[str, str | None, str | None]:
+    """查询金蝶单据状态，严格区分 FOUND / NOT_FOUND（真删单） / QUERY_ERROR（接口异常）。
+
+    只有金蝶 HTTP 200 正常响应且明确返回空列表 `[]` 时才返回 NOT_FOUND；
+    任何网络超时、会话失效、5xx 或返回 Result.ResponseStatus 错误字典一律返回 QUERY_ERROR，
+    杜绝凌晨金蝶维护或网络抖动被误判为“金蝶单据已删除”。
+    """
     try:
         rows = await kingdee.query(
             form_id,
@@ -3148,16 +3174,62 @@ async def _query_kingdee_doc_status(
             limit=5,
         )
     except Exception as e:
-        logger.warning("[unaudit] 查 %s/%s 状态失败: %s", form_id, bill_no, e)
-        return None, None
-    if not rows or isinstance(rows[0], dict):
-        return None, None
+        logger.warning("[unaudit] 查 %s/%s 状态异常(跳过，不按删单处理): %s", form_id, bill_no, e)
+        return _KD_DOC_QUERY_ERROR, None, None
+
+    if isinstance(rows, list) and len(rows) == 0:
+        return _KD_DOC_NOT_FOUND, None, None
+
+    if _is_kingdee_error_rows(rows):
+        logger.warning(
+            "[unaudit] 查 %s/%s 返回金蝶错误结构(跳过，不按删单处理): %s",
+            form_id,
+            bill_no,
+            str(rows)[:300],
+        )
+        return _KD_DOC_QUERY_ERROR, None, None
+
     for row in rows:
         if isinstance(row, list) and len(row) >= 2 and str(row[0]) == bill_no:
             status = str(row[1]) if row[1] is not None else None
             approve_date = str(row[2]) if len(row) >= 3 and row[2] is not None else None
-            return status, approve_date
-    return None, None
+            if status is None:
+                return _KD_DOC_QUERY_ERROR, None, None
+            return _KD_DOC_FOUND, status, approve_date
+
+    logger.warning(
+        "[unaudit] 查 %s/%s 返回非空行但未匹配单号(按查询异常跳过): %s",
+        form_id,
+        bill_no,
+        str(rows)[:300],
+    )
+    return _KD_DOC_QUERY_ERROR, None, None
+
+
+async def _verify_kingdee_form_reachable(kingdee: KingdeeClient, form_id: str) -> bool:
+    """删单撤回前的金蝶存活探针：确认对应表单当前可正常返回至少 1 条有效单号。"""
+    try:
+        canary = await kingdee.query(form_id, "FBillNo", limit=1)
+    except Exception as e:
+        logger.warning("[unaudit] 金蝶表单 %s 存活探针异常: %s", form_id, e)
+        return False
+    if not isinstance(canary, list) or len(canary) == 0 or _is_kingdee_error_rows(canary):
+        logger.warning("[unaudit] 金蝶表单 %s 存活探针未返回有效数据: %s", form_id, str(canary)[:200])
+        return False
+    first_no = canary[0][0]
+    return isinstance(first_no, str) and bool(first_no.strip())
+
+
+async def _query_kingdee_doc_status(
+    kingdee: KingdeeClient, form_id: str, bill_no: str
+) -> tuple[str | None, str | None]:
+    """兼容旧调用签名：查金蝶单据当前的 FDocumentStatus + FApproveDate"""
+    state, status, approve_date = await _query_kingdee_doc_status_checked(
+        kingdee, form_id, bill_no
+    )
+    if state != _KD_DOC_FOUND:
+        return None, None
+    return status, approve_date
 
 
 async def scan_unaudit_and_cancel():
@@ -3251,22 +3323,46 @@ async def scan_unaudit_and_cancel():
                 continue
             form_id = _BILL_TYPE_TO_FORM[bill_type]
 
-            doc_status, approve_date = await _query_kingdee_doc_status(kingdee, form_id, bill_no)
+            kd_state, doc_status, approve_date = await _query_kingdee_doc_status_checked(
+                kingdee, form_id, bill_no
+            )
             await asyncio.sleep(0.3)  # 限速保护金蝶
 
-            if doc_status is None:
+            if kd_state == _KD_DOC_QUERY_ERROR:
+                logger.warning(
+                    "[unaudit] %s/%s 金蝶查询异常，跳过本轮检测（严禁按删单触发撤回）",
+                    form_id,
+                    bill_no,
+                )
+                continue
+
+            if kd_state == _KD_DOC_NOT_FOUND:
                 # 单据在金蝶中可能已被删除 — 需要自动撤回顺丰推送
                 # 安全检查：只处理确实推送成功的记录
                 if rec["status"] not in ("success", "callback_ok", "outstock_created"):
                     logger.info("[unaudit] %s 状态=%s 非成功推送，跳过删除检测", bill_no, rec["status"])
                     continue
 
-                # 防误判：连续查2次，间隔3秒，都查不到才认定为删除
+                # 防误判第1层：间隔3秒二次查询，必须仍然明确为 NOT_FOUND（若报 QUERY_ERROR 或 FOUND 均跳过）
                 logger.warning("[unaudit] %s/%s 金蝶查不到(疑似删除)，3秒后重试确认", form_id, bill_no)
                 await asyncio.sleep(3)
-                doc_status_retry, _ = await _query_kingdee_doc_status(kingdee, form_id, bill_no)
-                if doc_status_retry is not None:
+                retry_state, doc_status_retry, _ = await _query_kingdee_doc_status_checked(
+                    kingdee, form_id, bill_no
+                )
+                if retry_state == _KD_DOC_FOUND:
                     logger.info("[unaudit] %s 重试后查到状态=%s，非删除，跳过", bill_no, doc_status_retry)
+                    continue
+                if retry_state != _KD_DOC_NOT_FOUND:
+                    logger.warning("[unaudit] %s 重试时金蝶查询异常(%s)，放弃删单撤回", bill_no, retry_state)
+                    continue
+
+                # 防误判第2层：执行同表单金蝶存活探针，确认账套/数据库当前能正常返回数据
+                if not await _verify_kingdee_form_reachable(kingdee, form_id):
+                    logger.warning(
+                        "[unaudit] %s/%s 二次查询为空但金蝶存活探针未通过，疑似维护/权限抖动，放弃删单撤回",
+                        form_id,
+                        bill_no,
+                    )
                     continue
 
                 # 确认删除，执行取消
