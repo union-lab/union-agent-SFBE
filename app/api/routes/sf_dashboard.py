@@ -58,6 +58,7 @@ STATUS_LABELS = {
     "outstock_failed": "出库单失败",
     "cancelled": "已取消",
     "cancelled_by_unaudit": "反审核·已自动撤回",
+    "cancelled_by_deletion": "删单·已自动撤回",
     "unaudit_cancel_failed": "反审核·撤回失败",
     "auto_resolved": "已自动通过",
     "manual_resolved": "已人工确认",
@@ -193,9 +194,9 @@ STATUS_GROUPS = {
         "unaudit_cancel_failed",
     ],
     "all_failed": ["failed", "outstock_failed", "unaudit_cancel_failed"],
-    "all_ok": ["callback_ok", "outstock_created", "auto_resolved", "manual_resolved", "cancelled_by_unaudit"],
+    "all_ok": ["callback_ok", "outstock_created", "auto_resolved", "manual_resolved", "cancelled_by_unaudit", "cancelled_by_deletion"],
     "inbound": [],
-    "unaudit": ["cancelled_by_unaudit", "unaudit_cancel_failed"],
+    "unaudit": ["cancelled_by_unaudit", "cancelled_by_deletion", "unaudit_cancel_failed"],
 }
 
 
@@ -309,6 +310,7 @@ async def list_records(
                        r.outstock_no, r.fhtz_fid,
                        r.carrier_code, r.carrier_name, r.waybill_no,
                        r.sf_wms_status, r.sf_wms_status_text,
+                       r.cancel_reason, r.cancelled_at,
                        r.created_at, r.updated_at,
                        (
                          SELECT COUNT(*)::int FROM ods_sf_push_log L
@@ -520,7 +522,7 @@ async def retry_record(record_id: int):
         )
         if not rec:
             raise HTTPException(404, "记录不存在")
-        if rec["status"] not in ("failed", "outstock_failed", "timeout_alert", "callback_mismatch", "cancelled", "cancelled_by_unaudit", "outstock_created_no_callback"):
+        if rec["status"] not in ("failed", "outstock_failed", "timeout_alert", "callback_mismatch", "cancelled", "cancelled_by_unaudit", "cancelled_by_deletion", "outstock_created_no_callback"):
             raise HTTPException(400, f"当前状态 {rec['status']} 不支持重试")
 
     from app.services.sf_automation import retry_single_push
@@ -605,7 +607,7 @@ async def get_wms_status(record_id: int):
                    carrier_name = COALESCE(NULLIF($5, ''), carrier_name),
                    status = CASE
                        WHEN $1 = '1400'
-                            AND status NOT IN ('outstock_created', 'outstock_created_no_callback')
+                            AND status NOT IN ('outstock_created', 'outstock_created_no_callback', 'cancelled_by_unaudit', 'cancelled_by_deletion')
                        THEN 'cancelled'
                        ELSE status
                    END,
@@ -808,7 +810,7 @@ async def _sync_wms_status_batch(limit: int, only_empty: bool) -> dict:
                         carrier_name = COALESCE(NULLIF($5, ''), carrier_name),
                         status = CASE
                             WHEN $1 = '1400'
-                                 AND status NOT IN ('outstock_created', 'outstock_created_no_callback')
+                                 AND status NOT IN ('outstock_created', 'outstock_created_no_callback', 'cancelled_by_unaudit', 'cancelled_by_deletion')
                             THEN 'cancelled'
                             ELSE status
                         END,
